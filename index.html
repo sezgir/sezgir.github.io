@@ -777,7 +777,7 @@ async function statsPage() {
 }
 function setMeta(no, ds) { $("#meta").textContent = `#${no} · ${prettyDate(ds)}`; }
 // ---------- secure daily puzzle (from SECURE_FROM): the server makes it from a secret key, sends one test at a time and scores the raw answers ----------
-const SECURE_FROM = "2099-12-31"; // must match the worker; the launch date once the owner approves
+const SECURE_FROM = "2026-11-30"; // must match the worker
 const SECURE_TEST = (() => { try { if (/[?&]securetest=1/.test(location.search)) sessionStorage.setItem("sezgir:st", "1"); return sessionStorage.getItem("sezgir:st") === "1"; } catch { return false; } })(); // owner's preview before launch
 const secureDay = d => !!API && (d >= SECURE_FROM || (SECURE_TEST && d === today));
 const ANSWER = ["guess", "x", "h", "u", "sel"]; // the raw answer each test's run() returns, in TESTS order

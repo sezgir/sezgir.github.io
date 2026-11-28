@@ -5,6 +5,13 @@ CREATE TABLE IF NOT EXISTS plays (
   total   INTEGER NOT NULL,          -- 0..100
   scores  TEXT    NOT NULL,          -- JSON array of the five test scores
   created INTEGER NOT NULL,          -- unix ms
+  flags   TEXT,                      -- why a play looks suspicious (perfect, fast, eski), shown to the owner
+  PRIMARY KEY (date, client)
+);
+-- a secure daily game in progress: the server hands out one test at a time and scores the raw answers
+CREATE TABLE IF NOT EXISTS runs (
+  date TEXT NOT NULL, client TEXT NOT NULL, step INTEGER NOT NULL DEFAULT 0,
+  starts TEXT NOT NULL, scores TEXT NOT NULL, answers TEXT NOT NULL, flags TEXT, created INTEGER NOT NULL,
   PRIMARY KEY (date, client)
 );
 CREATE INDEX IF NOT EXISTS plays_date_total ON plays (date, total);

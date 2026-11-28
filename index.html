@@ -458,7 +458,9 @@ function submitPlay(rec) { if (rec.sent) return Promise.resolve(null); if (submi
       if (st) { if (/^[a-z0-9]{16,40}$/.test(st.client || "")) store.set("client", st.client); const h = store.get("history", {}); if (h[rec.date]) { h[rec.date].sent = true; store.set("history", h); } rec.sent = true; return st; } }
     return null; })().finally(() => { submitting = null; });
   return submitting; }
-function resendPending() { if (!API) return; const r = store.get("history", {})[ymd()]; if (r && !r.sent && !r.late && r.date === today) submitPlay(r); }
+function resendPending() { if (!API) return; const r = store.get("history", {})[ymd()]; if (!r || r.sent || r.late || r.date !== today) return;
+  if (r.secureA != null) { dayStep(TESTS.length, r.secureA).then(st => { if (!st || !(st.done || st.played)) return; const h = store.get("history", {}), x = h[r.date]; if (!x) return; (st.scores || []).forEach((v, k) => { if (x.results[k] && Number.isInteger(v)) x.results[k].score = v; }); x.total = st.total; x.sent = true; delete x.secureA; store.set("history", h); }); return; }
+  submitPlay(r); }
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") resendPending(); });
 function toast(msg) { const t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.h); toast.h = setTimeout(() => t.hidden = true, 1800); }
 function css(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
@@ -774,10 +776,44 @@ async function statsPage() {
   await loadDays(range); loadDay();
 }
 function setMeta(no, ds) { $("#meta").textContent = `#${no} · ${prettyDate(ds)}`; }
+// ---------- secure daily puzzle (from SECURE_FROM): the server makes it from a secret key, sends one test at a time and scores the raw answers ----------
+const SECURE_FROM = "2099-12-31"; // must match the worker; the launch date once the owner approves
+const SECURE_TEST = (() => { try { if (/[?&]securetest=1/.test(location.search)) sessionStorage.setItem("sezgir:st", "1"); return sessionStorage.getItem("sezgir:st") === "1"; } catch { return false; } })(); // owner's preview before launch
+const secureDay = d => !!API && (d >= SECURE_FROM || (SECURE_TEST && d === today));
+const ANSWER = ["guess", "x", "h", "u", "sel"]; // the raw answer each test's run() returns, in TESTS order
+async function dayStep(i, a, fresh) { const T = window.Telegram && window.Telegram.WebApp;
+  for (let k = 0; k < 3; k++) { if (k) await new Promise(ok => setTimeout(ok, k * 1200));
+    const r = await api("/day/next", { date: today, client: clientId(), initData: T && T.initData || undefined, i, a, test: SECURE_TEST || undefined, fresh: fresh || undefined }, i === TESTS.length);
+    if (r) { if (/^[a-z0-9]{16,40}$/.test(r.client || "")) store.set("client", r.client); return r; } }
+  return null; }
+let dayFirst = null; // the first test is fetched while the home screen is open, so "Boshlash" starts at once
+function prefetchDay() { if (secureDay(today) && (SECURE_TEST || !store.get("history", {})[today]) && !dayFirst) dayFirst = dayStep(0, undefined, SECURE_TEST); }
+async function waitStep(make, first) { let pr = first || make();
+  for (;;) { const tm = setTimeout(() => { showStage(false); const c = el("section", "card"); c.append(el("p", "lead", "Yuklanmoqda…")); show(c); }, 300); // only on a slow network
+    const r = await pr; clearTimeout(tm); if (r) return r;
+    await new Promise(res => { showStage(false); const c = el("section", "card"); c.append(el("h2", null, "Internet bilan bog'lanib bo'lmadi"), el("p", "lead", "O'yiningiz to'xtagan joyidan davom etadi. Internetni tekshirib, qayta urinib ko'ring."), btn("Qayta urinish", true, res)); show(c); });
+    pr = make(); } }
+function keepSecure(rec) { if (SECURE_TEST) return; const h = store.get("history", {}); h[rec.date] = rec; store.set("history", h); }
+async function playSecure() {
+  setMeta(todayNo, today); progress.hidden = false; const results = [];
+  let cur = await waitStep(() => dayStep(0, undefined, SECURE_TEST), dayFirst); dayFirst = null;
+  const fill = upto => { while (results.length < upto) { const k = results.length; results.push({ id: TESTS[k].id, score: (cur.scores || [])[k] || 0, human: "Bu testni avvalroq o'ynagansiz.", v: (cur.vs || [])[k] || "classic" }); } };
+  while (!cur.done && !cur.played) { const i = cur.i, t = TESTS[i], p = cur.p; fill(i);
+    renderProgress(results, i); await intro(t, i, TESTS.length, p); const { r, s } = await runTest(t, p);
+    results.push({ id: t.id, score: s, human: r.human, v: p.v }); renderProgress(results, i + 1);
+    const a = r[ANSWER[i]], make = () => dayStep(i + 1, a), next = make(); // sent now, so the next test is ready by the time the verdict is read
+    if (i === TESTS.length - 1) keepSecure({ date: today, no: todayNo, total: Math.round(results.reduce((x, y) => x + y.score, 0) / results.length), results, late: false, sent: false, secureA: a }); // survives closing the app
+    await verdict(t, r, s, i < TESTS.length - 1 ? `Keyingi test: ${TESTS[i + 1].name}` : "Umumiy natija");
+    cur = await waitStep(make, next); }
+  fill(TESTS.length); const sc = cur.scores || []; results.forEach((x, k) => { if (Number.isInteger(sc[k])) x.score = sc[k]; });
+  const rec = { date: today, no: todayNo, total: cur.total, results, late: false, sent: true };
+  keepSecure(rec); renderResults(rec);
+}
 async function playDaily(date = today) {
   if (typeof date !== "string") date = today;
+  if (date === today && secureDay(today)) return playSecure();
   const no = puzzleNo(date); setMeta(no, date);
-  const params = dailyParams(date); const results = [];
+  let params; if (secureDay(date)) { const r = await waitStep(() => api(`/day/params?date=${date}`)); params = r.params; } else params = dailyParams(date); const results = [];
   progress.hidden = false;
   for (let i = 0; i < TESTS.length; i++) { const t = TESTS[i]; renderProgress(results, i); await intro(t, i, TESTS.length, params[i]); const { r, s } = await runTest(t, params[i]); results.push({ id: t.id, score: s, human: r.human, v: params[i].v }); renderProgress(results, i + 1); await verdict(t, r, s, i < TESTS.length - 1 ? `Keyingi test: ${TESTS[i + 1].name}` : "Umumiy natija"); }
   const total = Math.round(results.reduce((s, r) => s + r.score, 0) / results.length);
@@ -854,7 +890,7 @@ function tgText(rec, challenge) { return challenge ? "Bugungi Sezgir'ni o'ynadim
 const WEEKDAYS = ["yakshanba", "dushanba", "seshanba", "chorshanba", "payshanba", "juma", "shanba"];
 async function globalBlock(box, rec) {
   let st;
-  if (!rec.sent) st = await submitPlay(rec);
+  if (!rec.sent && rec.secureA == null) st = await submitPlay(rec);
   else st = await api(`/stats?date=${rec.date}&total=${rec.total}`);
   if (!st || !st.players) { box.remove(); return; }
   const mine = Math.min(Math.floor(rec.total / 10), 9), max = Math.max(...st.hist, 1);
@@ -1080,9 +1116,11 @@ readChallenge();
       for (const x of p.plays) { if (h[x.date] || !/^\d{4}-\d{2}-\d{2}$/.test(x.date) || x.date > today || !Array.isArray(x.scores) || x.scores.length !== TESTS.length) continue;
         const params = dailyParams(x.date), no = puzzleNo(x.date);
         const idAt = i => i === 2 && x.date < "2026-11-19" ? "atlas" : i === 3 && x.date < "2026-11-21" ? "doira" : TESTS[i].id; // retired tests kept their slot
-        h[x.date] = { date: x.date, no, total: x.total, results: TESTS.map((t, i) => ({ id: idAt(i), score: x.scores[i], human: "Boshqa qurilmada o'ynalgan.", v: params[i].v })), late: false, sent: true }; added++; }
+        h[x.date] = { date: x.date, no, total: x.total, results: TESTS.map((t, i) => ({ id: idAt(i), score: x.scores[i], human: "Boshqa qurilmada o'ynalgan.", v: (x.v && x.v[i]) || params[i].v })), late: false, sent: true }; added++; }
       if (added) store.set("history", h); } }
   resendPending(); // a play whose send failed earlier (bad network, app closed too fast) goes out now
+  if (SECURE_TEST && API && !DUEL_ID) { playSecure(); return; } // owner's preview link: straight into a fresh secure game
+  prefetchDay();
   if (DUEL_ID && API) duelPage(); else if (OPEN_SUPPORT && API && BOT) supportPage(home); else home();
 })();
 })();

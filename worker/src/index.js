@@ -982,7 +982,7 @@ async function adoptClient(env, from, to) {
   return r.meta?.changes || 0;
 }
 // ---------- secure daily puzzle: the server makes it from a secret key, hands out one test at a time and scores the raw answers ----------
-const SECURE_FROM = "2099-12-31"; // first secure day (00:00 Tashkent); set to the launch date once the owner approves the preview
+const SECURE_FROM = "2026-11-30"; // first secure day (00:00 Tashkent), owner approved 2026-11-29
 const SECURE_GRACE = Date.parse(SECURE_FROM + "T00:00:00+05:00") + 2 * 864e5; // until then an old cached page may still /submit (flagged "eski")
 const tagCache = new Map();
 async function dayTag(env, date) { // HMAC(PUZZLE_KEY, date): unknowable without the key, the same for everyone that day
@@ -997,7 +997,7 @@ async function recordPlay(env, ctx, date, client, scores, flags) { // the one pl
   await bump(env, "p:" + date); await bump(env, "s:" + date, total);
   if (!await env.DB.prepare("SELECT 1 FROM plays WHERE client = ? AND date <> ? LIMIT 1").bind(client, date).first()) await bump(env, "players");
   ctx.waitUntil(announcePlay(env, client, date, total).catch(() => {})); ctx.waitUntil(maybeAskSupport(env, client).catch(() => {})); ctx.waitUntil(maybeAskFeedback(env, client).catch(() => {}));
-  if (flags) ctx.waitUntil(flagNotice(env, client, date, total, scores, flags).catch(() => {}));
+  if (flags && flags !== "eski") ctx.waitUntil(flagNotice(env, client, date, total, scores, flags).catch(() => {}));
   return true; }
 const FLAG_TEXT = { perfect: "4–5 ta test deyarli xatosiz (99–100)", fast: "test juda tez tugagan", eski: "eski versiyadan yuborilgan (ballni sayt hisoblagan)" };
 async function flagNotice(env, client, date, total, scores, flags) {

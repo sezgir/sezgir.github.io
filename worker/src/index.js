@@ -1,4 +1,5 @@
 // Sezgir stats API: stores one score per player per day, returns daily aggregates.
+import { dayParams, errOf, scoreOf, SIGMA } from "./puzzle.js";
 const DATE = /^\d{4}-\d{2}-\d{2}$/, CLIENT = /^[a-z0-9]{16,40}$/;
 
 function cors(req, env) {
@@ -980,6 +981,63 @@ async function adoptClient(env, from, to) {
   const r = await env.DB.prepare("UPDATE plays SET client = ? WHERE client = ? AND date NOT IN (SELECT date FROM plays WHERE client = ?)").bind(to, from, to).run();
   return r.meta?.changes || 0;
 }
+// ---------- secure daily puzzle: the server makes it from a secret key, hands out one test at a time and scores the raw answers ----------
+const SECURE_FROM = "2099-12-31"; // first secure day (00:00 Tashkent); set to the launch date once the owner approves the preview
+const SECURE_GRACE = Date.parse(SECURE_FROM + "T00:00:00+05:00") + 2 * 864e5; // until then an old cached page may still /submit (flagged "eski")
+const tagCache = new Map();
+async function dayTag(env, date) { // HMAC(PUZZLE_KEY, date): unknowable without the key, the same for everyone that day
+  if (tagCache.has(date)) return tagCache.get(date);
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(env.PUZZLE_KEY || ""), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", k, new TextEncoder().encode("sezgir-day:" + date)));
+  const tag = Array.from(sig.slice(0, 12), x => x.toString(16).padStart(2, "0")).join(""); tagCache.set(date, tag); return tag; }
+async function recordPlay(env, ctx, date, client, scores, flags) { // the one place a daily play is stored; true if it is new
+  const total = Math.round(scores.reduce((a, s) => a + s, 0) / scores.length);
+  const ins = await env.DB.prepare("INSERT OR IGNORE INTO plays (date, client, total, scores, created, flags) VALUES (?, ?, ?, ?, ?, ?)").bind(date, client, total, JSON.stringify(scores), Date.now(), flags || null).run();
+  if (!ins.meta?.changes) return false;
+  await bump(env, "p:" + date); await bump(env, "s:" + date, total);
+  if (!await env.DB.prepare("SELECT 1 FROM plays WHERE client = ? AND date <> ? LIMIT 1").bind(client, date).first()) await bump(env, "players");
+  ctx.waitUntil(announcePlay(env, client, date, total).catch(() => {})); ctx.waitUntil(maybeAskSupport(env, client).catch(() => {})); ctx.waitUntil(maybeAskFeedback(env, client).catch(() => {}));
+  if (flags) ctx.waitUntil(flagNotice(env, client, date, total, scores, flags).catch(() => {}));
+  return true; }
+const FLAG_TEXT = { perfect: "4–5 ta test deyarli xatosiz (99–100)", fast: "test juda tez tugagan", eski: "eski versiyadan yuborilgan (ballni sayt hisoblagan)" };
+async function flagNotice(env, client, date, total, scores, flags) {
+  const u = await env.DB.prepare("SELECT name, chat_id FROM tg_users WHERE client = ?").bind(client).first();
+  await tg(env, "sendMessage", { chat_id: OWNER_ID, parse_mode: "HTML", text: `⚠️ <b>Shubhali natija:</b> ${esc(u?.name || "noma'lum o'yinchi")} · #${puzzleNo(date)} · <b>${total}</b> (${scores.join(", ")})\n\nSabab: ${flags.split(",").map(f => FLAG_TEXT[f] || f).join("; ")}` }); }
+async function dayNext(env, b, ctx) {
+  if (!DATE.test(b.date || "") || !CLIENT.test(b.client || "")) return [400, { error: "bad body" }];
+  const test = !!b.test, today = tzDay();
+  if (b.date !== today || (!test && today < SECURE_FROM)) return [400, { error: "not a secure day" }];
+  let client = b.client;
+  if (b.initData && env.TG_BOT_TOKEN) { const c = await whoami(env, String(b.initData), b.client).catch(() => null); if (c && CLIENT.test(c)) client = c; }
+  if (client === b.client) client = await mainClient(env, client);
+  if (test) { const u = await tgUser(env, String(b.initData || "")); if (!u || u.id !== OWNER_ID) return [403, { error: "forbidden" }]; }
+  const key = test ? b.date + "#t" : b.date, now = Date.now(), i = Number(b.i);
+  if (!Number.isInteger(i) || i < 0 || i > 5) return [400, { error: "bad step" }];
+  if (!test) { const done = await env.DB.prepare("SELECT total, scores FROM plays WHERE date = ? AND client = ?").bind(b.date, client).first();
+    if (done) return [200, { played: true, total: done.total, scores: JSON.parse(done.scores), client: client !== b.client ? client : undefined }]; }
+  if (test && i === 0 && b.fresh) await env.DB.prepare("DELETE FROM runs WHERE date = ? AND client = ?").bind(key, client).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO runs (date, client, step, starts, scores, answers, created) VALUES (?, ?, 0, '[]', '[]', '[]', ?)").bind(key, client, now).run();
+  const run = await env.DB.prepare("SELECT * FROM runs WHERE date = ? AND client = ?").bind(key, client).first();
+  const starts = JSON.parse(run.starts), scores = JSON.parse(run.scores), answers = JSON.parse(run.answers), flags = new Set((run.flags || "").split(",").filter(Boolean));
+  const params = dayParams(await dayTag(env, b.date), b.date);
+  let step = run.step;
+  if (i === step + 1) { // the answer to test i-1
+    const k = i - 1; if (starts[k] == null) return [409, { error: "not started" }];
+    const err = errOf(k, params[k], b.a); if (err == null) return [400, { error: "bad answer" }];
+    scores[k] = scoreOf(err, SIGMA[k]); answers[k] = Number(b.a); if (now - starts[k] < 1200) flags.add("fast");
+    step = i;
+  } else if (i > step + 1) return [409, { error: "out of order", step }];
+  let at = Math.max(i, step); // reopened midway: carry on from the first unanswered test, answered ones stay as they were
+  if (at < 5 && starts[at] == null) starts[at] = now;
+  if (step >= 5 && scores.filter(x => x >= 99).length >= 4) flags.add("perfect");
+  const fl = [...flags].join(",") || null;
+  await env.DB.prepare("UPDATE runs SET step = ?, starts = ?, scores = ?, answers = ?, flags = ? WHERE date = ? AND client = ?").bind(step, JSON.stringify(starts), JSON.stringify(scores), JSON.stringify(answers), fl, key, client).run();
+  const extra = client !== b.client ? { client } : {};
+  if (at < 5) return [200, { i: at, p: params[at], scores: scores.slice(0, at), vs: params.slice(0, at).map(p => p.v), ...extra }];
+  const total = Math.round(scores.reduce((a, s) => a + s, 0) / scores.length);
+  if (test) return [200, { done: true, test: true, total, scores, flags: fl, ...(await stats(env, b.date, total, null)), ...extra }];
+  const fresh = await recordPlay(env, ctx, b.date, client, scores, fl);
+  return [200, { done: true, total, scores, ...(await stats(env, b.date, total, fresh ? [total, scores] : null)), ...extra }]; }
 async function mainClient(env, client) { const a = await env.DB.prepare("SELECT client FROM aliases WHERE alias = ?").bind(client).first(); return a ? a.client : client; }
 // 21:00 check for the owner: a play that landed on an unknown id within 15 min of someone joining, while that person shows no play today
 async function watchMisses(env) {
@@ -1112,13 +1170,9 @@ export default {
         let client = b.client;
         if (b.initData && env.TG_BOT_TOKEN) { const c = await whoami(env, String(b.initData), b.client).catch(() => null); if (c && CLIENT.test(c)) client = c; }
         if (client === b.client) client = await mainClient(env, client); // a browser id already linked to a Telegram user
-        const ins = await env.DB.prepare("INSERT OR IGNORE INTO plays (date, client, total, scores, created) VALUES (?, ?, ?, ?, ?)").bind(b.date, client, total, JSON.stringify(scores), Date.now()).run();
-        const fresh = !!ins.meta?.changes;
-        if (fresh) {
-          await bump(env, "p:" + b.date); await bump(env, "s:" + b.date, total);
-          if (!await env.DB.prepare("SELECT 1 FROM plays WHERE client = ? AND date <> ? LIMIT 1").bind(client, b.date).first()) await bump(env, "players");
-          ctx.waitUntil(announcePlay(env, client, b.date, total).catch(() => {})); ctx.waitUntil(maybeAskSupport(env, client).catch(() => {})); ctx.waitUntil(maybeAskFeedback(env, client).catch(() => {}));
-        }
+        // secure days score on the server (/day/next); an old cached page may still send its own scores for a short while, flagged
+        if (b.date >= SECURE_FROM) { if (Date.now() > SECURE_GRACE) return json({ error: "update" }, 410, h); }
+        const fresh = await recordPlay(env, ctx, b.date, client, scores, b.date >= SECURE_FROM ? "eski" : null);
         const out = await stats(env, b.date, total, fresh ? [total, scores] : null);
         return json(client !== b.client ? { ...out, client } : out, 200, h);
       }
@@ -1130,10 +1184,19 @@ export default {
         const b = await req.json().catch(() => null); if (!b) return json({ error: "bad body" }, 400, h);
         return json(await duelApi(env, url.pathname, b, ctx), 200, h);
       }
+      if (url.pathname === "/day/next" && req.method === "POST") {
+        const b = await req.json().catch(() => null); if (!b) return json({ error: "bad body" }, 400, h);
+        const [st, out] = await dayNext(env, b, ctx); return json(out, st, { ...h, "Cache-Control": "no-store" });
+      }
+      if (url.pathname === "/day/params" && req.method === "GET") { // a past secure day, for the archive (it no longer counts, so its answers may be public)
+        const date = url.searchParams.get("date") || ""; if (!DATE.test(date) || date < SECURE_FROM || date >= tzDay()) return json({ error: "bad date" }, 400, h);
+        return json({ params: dayParams(await dayTag(env, date), date) }, 200, { ...h, "Cache-Control": "public, max-age=86400" });
+      }
       if (url.pathname === "/myplays" && req.method === "GET") { // all past plays of a player: a fresh Telegram webview or another device refills the archive
         const client = url.searchParams.get("client") || ""; if (!CLIENT.test(client)) return json({ error: "bad query" }, 400, h);
         const r = await env.DB.prepare("SELECT date, total, scores FROM plays WHERE client = ? ORDER BY date DESC LIMIT 400").bind(client).all();
-        return json({ plays: r.results.map(x => ({ date: x.date, total: x.total, scores: JSON.parse(x.scores) })) }, 200, { ...h, "Cache-Control": "no-store" });
+        const plays = []; for (const x of r.results) plays.push({ date: x.date, total: x.total, scores: JSON.parse(x.scores), v: x.date >= SECURE_FROM ? dayParams(await dayTag(env, x.date), x.date).map(p => p.v) : undefined });
+        return json({ plays }, 200, { ...h, "Cache-Control": "no-store" });
       }
       if (url.pathname === "/myplay" && req.method === "GET") { // lets a second device (or a fresh Telegram webview) show today's result instead of a new game
         const client = url.searchParams.get("client") || "", date = url.searchParams.get("date") || "";
